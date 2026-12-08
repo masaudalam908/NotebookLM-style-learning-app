@@ -47,12 +47,41 @@ def get_client():
     return genai.Client(api_key=key)
 
 def generate_text(client, prompt, temperature=0.3):
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(temperature=temperature)
-    )
-    return (response.text or "").strip()
+    """Call Gemini and show a useful, non-secret error instead of a raw traceback."""
+    try:
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=temperature)
+        )
+        text = (response.text or "").strip()
+        if not text:
+            st.error("Gemini returned an empty response. Please try again or shorten the request.")
+            st.stop()
+        return text
+    except Exception as exc:
+        # The Google Gen AI SDK already retries transient 5xx errors automatically.
+        status = getattr(exc, "code", None)
+        api_message = getattr(exc, "message", None)
+        if status == 400:
+            message = "Gemini rejected this request. Try selecting fewer PDF pages or using a shorter prompt."
+        elif status in (401, 403):
+            message = "Authentication or permission failed. Check the GEMINI_API_KEY secret and confirm that the Gemini API is enabled for that key's project."
+        elif status == 404:
+            message = f"The model '{MODEL}' is unavailable to this API key. Verify the model ID and API access."
+        elif status == 429:
+            message = "Gemini rate limit or quota reached. Wait before trying again and review your API usage limits."
+        elif isinstance(status, int) and status >= 500:
+            message = "Gemini's servers returned a temporary error after automatic retries. Wait 1–2 minutes and try again. If it continues, check the Google AI status and try a shorter request."
+        else:
+            message = "Gemini request failed. Check the API key, model access, quota, and Streamlit Cloud logs."
+        detail = f"HTTP {status}" if status is not None else type(exc).__name__
+        if api_message:
+            # Keep a short diagnostic detail; never print the API key or request contents.
+            detail += f" — {str(api_message)[:240]}"
+        st.error(message)
+        st.caption(f"Diagnostic: {detail}")
+        st.stop()
 
 def extract_pdf(uploaded_file):
     doc = fitz.open(stream=uploaded_file.getvalue(), filetype="pdf")
@@ -383,11 +412,16 @@ with tabs[2]:
     quiz_topic = st.text_input("Quiz topic", placeholder="e.g. Relational algebra")
     quiz_count = st.slider("Number of MCQs", 5, 20, 10)
     quiz_level = st.selectbox("Difficulty", ["Mixed", "Easy", "Medium", "Hard"])
+    quiz_format = st.selectbox("Question format", ["MCQs", "True / False", "Short answer", "Mixed"])
     if st.button("Generate quiz", key="quiz_generate", disabled=not chunks):
         hits = retrieve(client, quiz_topic or "important concepts", 12)
-        prompt = f"""Generate {quiz_count} {quiz_level} multiple-choice questions in {language} using ONLY the extracts.
-Return ONLY JSON: {{"questions":[{{"question":"...","options":["A. ...","B. ...","C. ...","D. ..."],"answer":"A","explanation":"...","source":"filename, page N"}}]}}
-The answer field must be exactly A, B, C, or D. Make plausible distractors.
+        prompt = f"""Generate {quiz_count} {quiz_level} quiz questions in {language} using ONLY the extracts.
+Question format: {quiz_format}. For MCQs, use four options and answer as A/B/C/D.
+For True/False, use options ["True","False"] and answer exactly "True" or "False".
+For short answer, use an empty options array and provide a concise model answer in "answer".
+For Mixed, include a balanced mixture of all three types.
+Return ONLY JSON: {{"questions":[{{"type":"mcq|true_false|short_answer","question":"...","options":["A. ...","B. ...","C. ...","D. ..."],"answer":"A","explanation":"...","source":"filename, page N"}}]}}
+Make distractors plausible where applicable. Do not include markdown.
 EXTRACTS:
 {make_context(hits)}"""
         with st.spinner("Creating quiz..."):
@@ -403,17 +437,32 @@ EXTRACTS:
         with st.form("quiz_form"):
             answers = {}
             for i, q in enumerate(questions):
+                qtype = str(q.get("type", "mcq")).lower()
                 st.markdown(f"**Q{i+1}. {q.get('question','')}**")
-                answers[i] = st.radio("Choose one", q.get("options", []), key=f"q_{i}", index=None)
+                if qtype == "short_answer":
+                    answers[i] = st.text_input("Your answer", key=f"q_{i}")
+                else:
+                    options = q.get("options", []) or ["True", "False"]
+                    answers[i] = st.radio("Choose one", options, key=f"q_{i}", index=None)
                 st.caption(q.get("source", "PDF source"))
             submitted = st.form_submit_button("Submit answers")
         if submitted:
             score = 0
             for i, q in enumerate(questions):
-                selected = answers.get(i) or ""
-                selected_letter = selected[:1].upper()
-                correct = str(q.get("answer", "")).strip().upper()[:1]
-                if selected_letter == correct:
+                selected = (answers.get(i) or "").strip()
+                correct_raw = str(q.get("answer", "")).strip()
+                qtype = str(q.get("type", "mcq")).lower()
+                if qtype == "short_answer":
+                    key_terms = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", correct_raw) if len(w) > 3]
+                    is_correct = bool(selected) and (
+                        selected.lower() == correct_raw.lower() or
+                        (key_terms and sum(term in selected.lower() for term in key_terms) >= max(1, math.ceil(len(key_terms)*0.6)))
+                    )
+                elif qtype == "true_false":
+                    is_correct = selected.lower() == correct_raw.lower()
+                else:
+                    is_correct = selected[:1].upper() == correct_raw[:1].upper()
+                if is_correct:
                     score += 1
             st.session_state["quiz_result"] = {"answers": answers, "score": score}
         if "quiz_result" in st.session_state:
@@ -421,10 +470,11 @@ EXTRACTS:
             st.metric("Your score", f'{result["score"]} / {len(questions)}',
                       f'{(result["score"]/len(questions))*100:.0f}%')
             for i, q in enumerate(questions):
-                correct = str(q.get("answer", "")).strip().upper()[:1]
-                selected = (result["answers"].get(i) or "")[:1].upper()
+                correct = str(q.get("answer", "")).strip()
+                selected = str(result["answers"].get(i) or "").strip()
                 st.markdown(f"**Q{i+1}. {q.get('question','')}**")
-                st.write(f"Your answer: {selected or 'Not answered'} · Correct answer: {correct}")
+                st.write(f"Your answer: {selected or 'Not answered'}")
+                st.write(f"Correct answer / model answer: {correct}")
                 st.write(q.get("explanation", ""))
                 st.caption(q.get("source", ""))
         quiz_text = "\n\n".join(
