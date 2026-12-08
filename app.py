@@ -21,7 +21,7 @@ from pptx.dml.color import RGBColor
 
 # ---------------------------- Configuration ----------------------------
 st.set_page_config(page_title="StudyLens AI", page_icon="📚", layout="wide")
-MODEL = "gemini-2.0-flash"
+MODEL = "gemini-3.8-flash"
 EMBED_MODEL = "gemini-embedding-001"
 MAX_CHUNK_CHARS = 1800
 CHUNK_OVERLAP = 250
